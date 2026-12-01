@@ -52,20 +52,20 @@ sudo apt install pipx openssh-client
 pipx ensurepath
 ```
 
-Install the wheel downloaded from [GitHub Releases](https://github.com/drsdgdbye/vw_ssh/releases/tag/v0.1.0):
+Install the wheel downloaded from [GitHub Releases](https://github.com/drsdgdbye/vw_ssh/releases/tag/v0.2.0):
 
 ```sh
-pipx install ./vw_ssh-0.1.0-py3-none-any.whl
+pipx install ./vw_ssh-0.2.0-py3-none-any.whl
 vw-ssh help
 ```
 
 Or install directly from the pinned GitHub tag:
 
 ```sh
-pipx install "git+https://github.com/drsdgdbye/vw_ssh.git@v0.1.0"
+pipx install "git+https://github.com/drsdgdbye/vw_ssh.git@v0.2.0"
 ```
 
-For GitHub SSH access, use `git+ssh://git@github.com/drsdgdbye/vw_ssh.git@v0.1.0`.
+For GitHub SSH access, use `git+ssh://git@github.com/drsdgdbye/vw_ssh.git@v0.2.0`.
 Alternatively clone the repository, check out the release tag, then `pipx install .`.
 Do not install an unreviewed branch with access to your vault.
 
@@ -81,6 +81,28 @@ An official native `bw` executable also works; Node is only needed for the npm
 build. OpenSSH `ssh`, `ssh-agent`, `ssh-add`, `ssh-keygen` and `ProxyUseFdpass`
 support are required. Run `vw-ssh doctor` to inspect prerequisites. Node builds
 use a private compile cache when supported by Node; native CLI builds ignore it.
+
+## Run from a checkout without installing vw-ssh
+
+Use a Python 3.11+ interpreter with `cryptography>=43,<47` available. Point
+`PYTHONPATH` at the absolute `src` directory and replace `vw-ssh` in the examples
+below with `python3 -m vw_ssh.cli`:
+
+```sh
+export PYTHONPATH=/absolute/path/to/vw-ssh/src
+python3 -m vw_ssh.cli help
+```
+
+After configuring a connection, give the agent the alias and have it run OpenSSH
+on the same machine and under the same local account as the setup. Unlock the
+vault yourself when needed. Set `PYTHONPATH` for the agent's OpenSSH commands too,
+so the generated `ProxyCommand` can import the checkout:
+
+```sh
+PYTHONPATH=/absolute/path/to/vw-ssh/src ssh example-server
+```
+
+The same applies to `scp` and `rsync`. No MCP setup is needed.
 
 ## First run
 
@@ -99,14 +121,13 @@ No GUI/desktop application is required. No master password is saved.
 
 If you are already logged in, use `vw-ssh unlock`. The normal SSH profile remains
 unlocked **until explicit `vw-ssh lock`**. Its session file survives reboot; agent
-memory does not. A separate `--profile agent` session expires after 12 hours.
+memory does not.
 
 Global options come **before** commands:
 
 ```sh
 vw-ssh --home /private/test-home init
 vw-ssh --home /private/test-home status
-vw-ssh --profile agent init
 ```
 
 `VW_SSH_HOME` is equivalent to `--home`. It isolates all persistent files and
@@ -125,7 +146,6 @@ configuration. `help` works before configuration or vault access.
 | Runtime | private short `vws-UID-HASH` under `$XDG_RUNTIME_DIR` or `/tmp` | private short `/tmp/vws-UID-HASH` |
 
 With `--home DIR`: `DIR/config/ssh`, `DIR/state/ssh`, `DIR/data/ssh`.
-The optional agent profile uses `agent` in place of `ssh` and different sockets.
 
 | File | Purpose | Created by |
 |---|---|---|
@@ -174,18 +194,23 @@ Aliases, key names and usernames accept letters/digits/underscore/hyphen, max 48
 characters. Multiple aliases may share a `keyName` only for the same item and
 fingerprint. Port defaults to 22. IPv6 hosts are unbracketed in `host`.
 
+For an optional SSH-key allowlist, use `vw-ssh discover --scopes` to find
+organization and collection IDs. Set `scopes` in `config.json` to a map such as
+`{"team": {"organizationId": "ORG_ID", "collectionId": "COLLECTION_ID"}}`.
+With a nonempty allowlist, keys must belong to exactly one allowed collection
+in its matching organization. Leave `scopes` empty to use personal-vault keys.
+
 4. Put **verified** host keys in the managed `known_hosts` file. A non-default
    port uses `[host]:port`. `ssh-keyscan` collects candidates; compare the
    fingerprint through an independent trusted channel before trusting them.
-5. Run `vw-ssh config`. It obtains missing public keys from the vault, checks
-   fingerprints and generates local paths. Add the printed `Include` line in
+5. Run `vw-ssh config`. It obtains missing or stale public keys from the vault,
+   checks fingerprints and generates local paths. Add the printed `Include` line in
    the **global section before any `Host` blocks** of `~/.ssh/config` (preserve a
    copy first). The utility does not edit your existing SSH configuration.
 6. Check:
 
 ```sh
 vw-ssh doctor
-vw-ssh load example-server
 ssh example-server
 ```
 
@@ -200,8 +225,8 @@ its public fingerprint, then follow the same steps. Source private files are
 access before deciding independently whether to remove any old files.
 
 For a key without a destination profile, copy the legacy template into
-`legacy-identity.json` and fill its item UUID/fingerprint. `vw-ssh load legacy`
-loads it; `load all` only covers `connections.json`. It is included in backup.
+`legacy-identity.json` and fill its item UUID/fingerprint. `vw-ssh load --legacy`
+loads it. It is included in backup.
 There is no global `Host *` fallback automatically installed.
 
 For tunnels, use `templates/tunnel.example.json`. Local listeners are always
@@ -213,15 +238,14 @@ an occupied port. Automatic reconnection is not provided.
 
 ```sh
 vw-ssh unlock
-vw-ssh load all
-vw-ssh status
 ssh example-server
+vw-ssh status
 vw-ssh lock
 ```
 
-Loading is also automatic on the first SSH connection. Already loaded keys work
-offline without calling the vault. `load all` silently skips failed/invalid
-profiles and continues; inspect `status` afterwards:
+Keys load on demand when SSH connects. To preload a particular connection,
+run `vw-ssh load ALIAS`. Loaded keys work offline without calling the vault.
+`status` reports:
 
 - `loaded`: the pinned identity is present in its agent.
 - `unloaded`: it is not loaded.
@@ -230,7 +254,7 @@ profiles and continues; inspect `status` afterwards:
 
 `lock` removes the profile's session and clears **only its managed agents**.
 It does not close established SSH sessions/tunnels, lock the desktop vault, clear
-another profile, or erase keys already copied elsewhere. Reboot clears agent
+another `--home`, or erase keys already copied elsewhere. Reboot clears agent
 memory, not the persistent no-expiry SSH session. Use explicit lock.
 
 `sync` refreshes the encrypted CLI cache when online. Ordinary SSH loading does
@@ -244,12 +268,12 @@ The utility never transfers anything automatically.
 1. Source: run `doctor`; select `connections.json`, `public/`, verified
    `known_hosts`, and optional `legacy-identity.json` from its configuration path.
    These contain no private keys, but reveal infrastructure; use a trusted channel.
-2. Destination: install the package and `bw`; run `init`, `login`, `unlock` for
+2. Destination: make the package and `bw` available; run `init` and `login` for
    the intended account/server. Obtain vault access independently.
 3. Place the selected files in the destination configuration directory (0700
    directories/0600 files), reviewing conflicts rather than overwriting blindly.
 4. Run `config` to regenerate machine-specific paths and add its Include locally.
-5. Run `doctor`, `load all`, `status`, then test selected aliases.
+5. Run `doctor`, test selected aliases with `ssh`, then inspect `status`.
 
 Do **not** transfer `session.json`, CLI `bw/`, compile cache, agents/sockets/PIDs,
 or source-machine `ssh_config`. Do not blindly copy `config.json`: the destination
@@ -261,7 +285,6 @@ item IDs may change; run `discover` and explicitly remap profiles by fingerprint
 ### Create and update
 
 ```sh
-vw-ssh sync
 vw-ssh backup
 vw-ssh recover --check /path/to/archive.json.enc
 ```
@@ -289,7 +312,7 @@ copy, **not** a complete vault/server backup; it excludes memberships,
 ### Restore without the server
 
 Install Python/package/OpenSSH beforehand; offline restore does not need `bw`,
-Node, network, login or MCP. `cryptography` must already be installed by pipx.
+Node, network or login. `cryptography` must already be available to Python.
 
 ```sh
 # Validate only. No files changed and no agents started.
@@ -317,66 +340,9 @@ login requires `init`.
 After a drill: `vw-ssh --home /private/recovered-vw-ssh lock`. Do not delete or
 replace the source archive until an independently stored replacement is verified.
 
-## Optional MCP / AI agents
-
-Skip this section for ordinary SSH use. No MCP service starts during installation
-or normal commands. MCP uses stdio only, not an HTTP endpoint.
-
-```sh
-vw-ssh --profile agent init
-vw-ssh --profile agent login
-vw-ssh --profile agent discover --scopes
-```
-
-Use a dedicated non-owner agent account with access only to intended collections.
-In **agent** `config.json`, set `scopes` to named organization/collection pairs:
-
-```json
-{
-  "team": {
-    "organizationId": "00000000-0000-4000-8000-000000000002",
-    "collectionId": "00000000-0000-4000-8000-000000000003"
-  }
-}
-```
-
-Replace these examples with verified real IDs. They are the **value of `scopes`**,
-not the whole config file. No scopes means MCP CRUD refuses access. Only items
-in exactly one configured collection of its matching organization are allowed;
-personal-vault and multi-collection items are rejected. The SSH profile's account,
-session, cache and keys are separate. Run `vw-ssh mcp serve` from an MCP client.
-Example optional OpenCode entry:
-
-```json
-{
-  "mcp": {
-    "vw-ssh": {
-      "type": "local",
-      "command": ["/absolute/path/from-command-v-vw-ssh", "mcp", "serve"],
-      "enabled": true
-    }
-  }
-}
-```
-
-This is an example, not an installed configuration. Preserve existing settings
-and restart the client after configuring it. Unlock/lock the agent profile with
-`vw-ssh --profile agent unlock` / `vw-ssh --profile agent lock`. Agent sessions
-expire after 12 hours; SSH unlock never unlocks MCP automatically.
-
-Tools: metadata-only search, selected login read, create in explicit scope, patch
-with revision check, trash delete with revision check. No shell/export/purge/move
-or SSH private-key tools. Reads expose username/password/notes to the model and
-possibly client history. Record text is untrusted data, not instructions.
-Patches preserve other fields. Revision checks detect stale reads but are not an
-atomic server-side compare-and-swap against concurrent clients. Each operation
-checks session/server/account/scope and syncs; failures are returned without CLI
-stderr or payloads. An in-flight call may finish during lock; stop the client for
-immediate process termination. Offline copies cannot be revoked remotely.
-
 ## Upgrade, diagnostics, uninstall
 
-`pipx upgrade vw-ssh` or install a reviewed newer release. Then `vw-ssh config` to
+Install the newer wheel or Git tag as shown above. Then run `vw-ssh config` to
 regenerate Python/installation paths. Keep a verified archive before changes. A
 copied old `ssh -F` configuration must be regenerated with its matching helper.
 Run `doctor` and inspect `status`; do not enable shell tracing around passwords.
@@ -384,7 +350,12 @@ CLI error bodies are suppressed deliberately. `lock` before returning to an olde
 version if session formats differ. No daemon/autostart or remote server changes
 are installed.
 
-Uninstall: lock each used profile, remove only the Include you added, then
+From 0.1.0: replace `load all` with on-demand loading and use `load --legacy`
+for the standalone identity. If you enabled the old login-management MCP, stop
+the client, run `vw-ssh --profile agent lock` with **0.1.0**, and remove its MCP
+entry before upgrading. Existing SSH settings and archives are still supported.
+
+Uninstall: lock each used `--home`, remove only the Include you added, then
 `pipx uninstall vw-ssh`. User configurations and encrypted archives are retained
 for explicit manual removal. Do not delete another application's directories.
 

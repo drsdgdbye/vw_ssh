@@ -57,10 +57,7 @@ def name(value):
 
 
 class Paths:
-    def __init__(self, profile='ssh'):
-        if profile not in {'ssh', 'agent'}:
-            raise Error('Unknown profile.')
-        self.profile = profile
+    def __init__(self):
         override = os.environ.get('VW_SSH_HOME')
         if override:
             root = Path(override).expanduser().resolve()
@@ -72,7 +69,7 @@ class Paths:
             config = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'vw-ssh'
             state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'vw-ssh'
             data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'vw-ssh'
-        self.config, self.state, self.data = (p / profile for p in (config, state, data))
+        self.config, self.state, self.data = (p / 'ssh' for p in (config, state, data))
         digest = hashlib.sha256(str(self.config).encode()).hexdigest()[:12]
         base = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) if sys.platform != 'darwin' else Path('/tmp')
         self.runtime = base / f'vws-{os.getuid()}-{digest}'

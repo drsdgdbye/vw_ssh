@@ -1,4 +1,4 @@
-"""Official Password Manager CLI and independent local sessions."""
+"""Official Password Manager CLI and its isolated local session."""
 import base64
 import getpass
 import os
@@ -53,8 +53,7 @@ class Vault:
         return session['token']
 
     def save_session(self, token):
-        expiry = time.time() + 43200 if self.paths.profile == 'agent' else None
-        write_json(self.paths.state / 'session.json', {'token': token, 'expires': expiry})
+        write_json(self.paths.state / 'session.json', {'token': token, 'expires': None})
 
     def run(self, args, value=None, *, authenticated=True):
         import json
@@ -102,13 +101,13 @@ class Vault:
         if result.returncode or not token or '\n' in token:
             raise Error('Login/unlock failed; output suppressed.')
         self.save_session(token)
-        print('Unlocked for 12 hours.' if self.paths.profile == 'agent' else 'Unlocked until explicit lock.')
+        print('Unlocked until explicit lock.')
 
-    def area(self, item, *, required=False):
+    def area(self, item):
         for scope, pair in self.config['scopes'].items():
             if item.get('organizationId') == pair['organizationId'] and item.get('collectionIds') == [pair['collectionId']]:
                 return scope
-        if required or self.config['scopes'] or self.paths.profile == 'agent':
+        if self.config['scopes']:
             raise Error('Item outside allowed exclusive collection.')
         return None
 

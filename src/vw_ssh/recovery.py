@@ -16,6 +16,7 @@ from .storage import Error, name, private_dir, read_json, write_file, write_json
 from .vault import Vault, validate_config
 
 FORMAT = 'vw-ssh-recovery-v2'
+MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 
 
 def derive(password, salt):
@@ -73,10 +74,13 @@ def backup(paths, output=None):
     key = derive(password, salt)
     content = json.dumps(payload).encode()
     encrypted = AESGCM(key).encrypt(nonce, content, FORMAT.encode())
-    directory = private_dir(paths.data / 'recovery')
-    path = Path(output).expanduser() if output else directory / (time.strftime('%Y%m%d-%H%M%S-') + os.urandom(3).hex() + '.json.enc')
     envelope = {'format': FORMAT, 'salt': salt.hex(), 'nonce': nonce.hex(), 'ciphertext': encrypted.hex()}
-    write_json(path, envelope, replace=False)
+    serialized = json.dumps(envelope, indent=2) + '\n'
+    if len(serialized) > MAX_ARCHIVE_BYTES:  # The envelope is ASCII, so length is also byte size.
+        raise Error('Recovery archive exceeds the 32 MiB limit.')
+    directory = paths.data / 'recovery'
+    path = Path(output).expanduser() if output else directory / (time.strftime('%Y%m%d-%H%M%S-') + os.urandom(3).hex() + '.json.enc')
+    write_file(path, serialized, replace=False)
     saved = read_json(path)
     if AESGCM(key).decrypt(bytes.fromhex(saved['nonce']), bytes.fromhex(saved['ciphertext']), FORMAT.encode()) != content:
         raise Error('Written archive verification failed; previous backups were not replaced.')
@@ -87,7 +91,7 @@ def backup(paths, output=None):
 
 def decrypt(path, paths):
     path = Path(path).expanduser()
-    if path.stat().st_size > 32 * 1024 * 1024:
+    if path.stat().st_size > MAX_ARCHIVE_BYTES:
         raise Error('Recovery archive exceeds the 32 MiB limit.')
     envelope = json.loads(path.read_text())
     format_name = envelope.get('format')

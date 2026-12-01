@@ -1,25 +1,20 @@
-import array
-from contextlib import redirect_stdout, redirect_stderr
-import copy
+from contextlib import redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
-import shlex
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
-import time
 import unittest
 from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 
-from vw_ssh import cli, mcp, recovery, ssh, vault
+from vw_ssh import cli, recovery, ssh, vault
 from vw_ssh.storage import Error, Paths, private_dir, read_json, write_file, write_json
 
 ITEM = '00000000-0000-4000-8000-000000000001'
@@ -53,7 +48,7 @@ class AppTests(unittest.TestCase):
                   'keyName': 'example', 'itemId': ITEM, 'fingerprint': ssh.fingerprint(self.key['publicKey'])}
         self.vault = vault.Vault(self.paths)
 
-    def test_init_templates_repeat_and_help_without_mcp(self):
+    def test_init_templates_repeat_and_help(self):
         with redirect_stdout(io.StringIO()):
             cli.initialize(self.paths)
             cli.initialize(self.paths)
@@ -62,8 +57,6 @@ class AppTests(unittest.TestCase):
         self.assertEqual(len(list((self.paths.config / 'templates').glob('*.json'))), 3)
         for p in self.paths.config.rglob('*'):
             self.assertEqual(p.stat().st_mode & 0o777, 0o700 if p.is_dir() else 0o600)
-        self.assertNotEqual(self.paths.state, Paths('agent').state)
-        self.assertNotEqual(self.paths.runtime, Paths('agent').runtime)
 
     def test_atomic_files_permissions_and_no_overwrite(self):
         path = self.paths.config / 'atomic.json'
@@ -94,18 +87,10 @@ class AppTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(Error):
                 self.vault.area(dict(item, **fields))
 
-    def test_session_independence_ttl_and_rejection_before_cli(self):
+    def test_session_persists_until_removed_and_rejects_before_cli(self):
         self.vault.save_session('dummy-token')
         with patch('vw_ssh.vault.time.time', return_value=10**15):
             self.assertEqual(self.vault.token(), 'dummy-token')
-        agent = Paths('agent')
-        agent.create()
-        write_json(agent.config / 'config.json', self.vault.config)
-        av = vault.Vault(agent)
-        av.save_session('dummy-agent')
-        with patch('vw_ssh.vault.time.time', return_value=10**15):
-            with self.assertRaises(Error):
-                av.token()
         (self.paths.state / 'session.json').unlink()
         with patch.object(vault.subprocess, 'run') as run:
             with self.assertRaises(Error):
@@ -136,21 +121,13 @@ class AppTests(unittest.TestCase):
                 self.vault.check()
 
     def test_authenticate_no_password_in_argv_or_stdout(self):
-        for profile in ['ssh', 'agent']:
-            paths = self.paths if profile == 'ssh' else Paths('agent')
-            paths.create()
-            if profile == 'agent':
-                write_json(paths.config / 'config.json', self.vault.config)
-            client = vault.Vault(paths)
-            with patch.object(client, 'run'), patch('getpass.getpass', return_value='DUMMY_PASSWORD'), \
-                 patch.object(vault.subprocess, 'run', return_value=Mock(returncode=0, stdout='DUMMY_TOKEN')) as run, \
-                 redirect_stdout(io.StringIO()) as output:
-                client.authenticate('login')
-            self.assertNotIn('DUMMY_PASSWORD', str(run.call_args.args))
-            self.assertNotIn('DUMMY_TOKEN', output.getvalue())
-            session = read_json(paths.state / 'session.json')
-            self.assertEqual(session['token'], 'DUMMY_TOKEN')
-            self.assertEqual(session['expires'] is None, profile == 'ssh')
+        with patch.object(self.vault, 'run'), patch('getpass.getpass', return_value='DUMMY_PASSWORD'), \
+             patch.object(vault.subprocess, 'run', return_value=Mock(returncode=0, stdout='DUMMY_TOKEN')) as run, \
+             redirect_stdout(io.StringIO()) as output:
+            self.vault.authenticate('login')
+        self.assertNotIn('DUMMY_PASSWORD', str(run.call_args.args))
+        self.assertNotIn('DUMMY_TOKEN', output.getvalue())
+        self.assertEqual(read_json(self.paths.state / 'session.json'), {'token': 'DUMMY_TOKEN', 'expires': None})
 
     def test_exact_key_and_identity_validated(self):
         item = {'id': ITEM, 'type': 5, 'sshKey': self.key}
@@ -181,17 +158,50 @@ class AppTests(unittest.TestCase):
             with self.assertRaises(Error):
                 ssh.validate_connection(dict(self.c, **bad))
 
-    def test_load_all_silent_and_status(self):
+    def test_config_refreshes_rotated_public_key(self):
+        public = self.paths.config / 'public/example.pub'
+        write_file(public, self.key['publicKey'])
+        rotated = material()
+        connection = dict(self.c, fingerprint=ssh.fingerprint(rotated['publicKey']))
+        write_json(self.paths.config / 'connections.json', {'example': connection})
+        item = {'id': ITEM, 'type': 5, 'sshKey': self.key}
+        with patch.object(vault.Vault, 'check'), patch.object(vault.Vault, 'run', return_value=item) as run, \
+             redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(Error, 'fingerprint mismatch'):
+                ssh.generate_config(self.paths)
+            self.assertEqual(public.read_text(), self.key['publicKey'])
+            run.return_value = dict(item, sshKey=rotated)
+            ssh.generate_config(self.paths)
+        self.assertEqual(public.read_text().strip(), rotated['publicKey'])
+
+    def test_load_alias_and_explicit_legacy(self):
+        write_json(self.paths.config / 'connections.json', {'all': self.c, 'legacy': self.c})
+        identity = {k: self.c[k] for k in ('keyName', 'itemId', 'fingerprint')}
+        write_json(self.paths.config / 'legacy-identity.json', identity)
+        with patch.object(ssh, 'ensure') as ensure, redirect_stdout(io.StringIO()):
+            cli.main(['load', 'all'])
+            cli.main(['load', 'legacy'])
+            cli.main(['load', '--legacy'])
+            self.assertEqual([call.args[1] for call in ensure.call_args_list], [self.c, self.c, identity])
+
+    def test_status(self):
         write_json(self.paths.config / 'connections.json', {'good': self.c, 'bad': {}, 'later': self.c})
-        with patch.object(ssh, 'ensure', side_effect=[Error('dummy'), Error('dummy'), None]) as load, \
-             redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
-            ssh.load_all(self.paths)
-        self.assertEqual(load.call_count, 3)
-        self.assertEqual(output.getvalue() + errors.getvalue(), '')
         with patch.object(ssh, 'listing', return_value=Mock(returncode=1, stdout='')), redirect_stdout(io.StringIO()) as output:
             ssh.status(self.paths)
         self.assertIn('good unloaded', output.getvalue())
         self.assertIn('bad unavailable', output.getvalue())
+
+    def test_lock_keeps_clearing_agents_after_timeout(self):
+        self.vault.save_session('dummy-token')
+        for key in ('one', 'two'):
+            write_file(self.paths.runtime / (key + '.sock'), '')
+        with patch.object(ssh.subprocess, 'run', side_effect=[subprocess.TimeoutExpired('ssh-add', 10),
+                                                             Mock(returncode=0)]) as run:
+            with self.assertRaisesRegex(Error, 'could not be cleared'):
+                ssh.lock(self.paths)
+        self.assertFalse((self.paths.state / 'session.json').exists())
+        self.assertEqual({Path(call.kwargs['env']['SSH_AUTH_SOCK']).name for call in run.call_args_list},
+                         {'one.sock', 'two.sock'})
 
     def test_real_agent_load_sign_and_lock_offline(self):
         pids = []
@@ -263,6 +273,12 @@ class AppTests(unittest.TestCase):
             finally:
                 self.stop_agents(cold)
 
+    def test_backup_rejects_archive_over_recovery_limit(self):
+        with patch.object(recovery, 'MAX_ARCHIVE_BYTES', 256):
+            with self.assertRaisesRegex(Error, 'limit'):
+                self.make_archive()
+        self.assertFalse((self.paths.data / 'recovery').exists())
+
     def test_recovery_wrong_password_tamper_and_v1(self):
         archive = self.make_archive()
         with patch('getpass.getpass', return_value='wrong-password'):
@@ -302,12 +318,18 @@ class AppTests(unittest.TestCase):
             recovery.validate_payload({'connections': {'example': bad}, 'keys': {ITEM: self.key}, 'known_hosts': ''})
 
     def test_fdpass_real_openssh_and_nondefault_port(self):
-        write_json(self.paths.config / 'connections.json', {'example': self.c})
-        write_file(self.paths.config / 'public/example.pub', self.key['publicKey'])
+        self.addCleanup(self.stop_agents, self.paths)
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             listener.listen()
             listener.settimeout(10)
+            connection = dict(self.c, host='127.0.0.1', port=listener.getsockname()[1])
+            write_json(self.paths.config / 'connections.json', {'example': connection})
+            write_file(self.paths.config / 'public/example.pub', self.key['publicKey'])
+            with ssh.agent_lock(self.paths):
+                ssh.load_material(self.paths, connection, self.key)
+            with redirect_stdout(io.StringIO()):
+                ssh.generate_config(self.paths)
             received = []
             def banner():
                 try:
@@ -319,84 +341,12 @@ class AppTests(unittest.TestCase):
                     pass
             thread = threading.Thread(target=banner)
             thread.start()
-            script = 'from vw_ssh import ssh; from vw_ssh.storage import Paths; ssh.ensure=lambda *a:None; ssh.proxy(Paths(), ' + repr(dict(self.c, host='127.0.0.1', port=listener.getsockname()[1])) + ')'
-            command = shlex.join([sys.executable, '-c', script])
-            result = subprocess.run(['ssh', '-F', '/dev/null', '-o', 'ProxyUseFdpass=yes',
-                '-o', 'ProxyCommand=' + command, '-o', 'ConnectTimeout=5', 'example.invalid'],
-                capture_output=True, timeout=15)
+            result = subprocess.run(['ssh', '-F', str(self.paths.config / 'ssh_config'),
+                                     '-o', 'ConnectTimeout=5', 'example'], cwd=self.root,
+                                    capture_output=True, timeout=15)
             thread.join(timeout=10)
             self.assertFalse(thread.is_alive())
             self.assertTrue(received and received[0].startswith(b'SSH-2.0-'), result.stderr.decode())
-
-
-class MCPTests(unittest.TestCase):
-    def setUp(self):
-        self.item = {'id': ITEM, 'type': 1, 'name': 'dummy', 'revisionDate': 'r1',
-            'organizationId': SCOPE['organizationId'], 'collectionIds': [SCOPE['collectionId']],
-            'login': {'username': 'dummy', 'password': 'DUMMY_SECRET', 'totp': 'DUMMY_TOTP'},
-            'notes': 'DUMMY_NOTES', 'fields': [{'name': 'keep', 'value': 'DUMMY_FIELD'}]}
-        self.vault = Mock()
-        self.vault.paths.profile = 'agent'
-        self.vault.config = {'scopes': {'team': SCOPE}}
-        self.vault.area = lambda i, **kw: vault.Vault.area(self.vault, i, **kw)
-        def run(args, value=None):
-            if args[0] == 'list':
-                return [copy.deepcopy(self.item)]
-            if args[0] == 'get':
-                return copy.deepcopy(self.item)
-            if args[0] == 'edit':
-                self.edited = value
-                return value
-        self.vault.run.side_effect = run
-
-    def test_metadata_patch_revision_acl(self):
-        self.assertNotIn('DUMMY_SECRET', str(mcp.execute(self.vault, 'search', {'query': 'dummy'})))
-        mcp.execute(self.vault, 'update', {'id': ITEM, 'revision': 'r1', 'changes': {'username': 'new'}})
-        self.assertEqual(self.edited['fields'], self.item['fields'])
-        self.assertEqual(self.edited['login']['totp'], 'DUMMY_TOTP')
-        for patch_item in [{'organizationId': None}, {'collectionIds': ['collection', 'other']}, {'organizationId': 'foreign'}]:
-            original = self.item
-            self.item = dict(original, **patch_item)
-            with self.assertRaises(Error):
-                mcp.execute(self.vault, 'delete', {'id': ITEM, 'revision': 'r1'})
-            self.item = original
-        with self.assertRaises(Error):
-            mcp.execute(self.vault, 'delete', {'id': ITEM, 'revision': 'old'})
-        with self.assertRaises(Error):
-            mcp.execute(self.vault, 'update', {'id': ITEM, 'revision': 'r1', 'changes': {'organizationId': 'foreign'}})
-
-    def test_ssh_profile_and_no_scopes_denied(self):
-        self.vault.paths.profile = 'ssh'
-        with self.assertRaises(Error):
-            mcp.execute(self.vault, 'read', {'id': ITEM})
-        self.vault.check.assert_not_called()
-        self.vault.paths.profile = 'agent'
-        self.vault.config['scopes'] = {}
-        with self.assertRaises(Error):
-            mcp.execute(self.vault, 'read', {'id': ITEM})
-
-    def test_create_read_delete_exact_scope_and_tool_set(self):
-        self.vault.run.side_effect = None
-        self.vault.run.return_value = self.item
-        result = mcp.execute(self.vault, 'create', {'scope': 'team', 'name': 'dummy'})
-        self.assertEqual(result['scope'], 'team')
-        created = self.vault.run.call_args.args[1]
-        self.assertEqual(created['collectionIds'], ['collection'])
-        result = mcp.execute(self.vault, 'read', {'id': ITEM})
-        self.assertEqual(result['password'], 'DUMMY_SECRET')
-        mcp.execute(self.vault, 'delete', {'id': ITEM, 'revision': 'r1'})
-        self.vault.run.assert_called_with(['delete', 'item', ITEM])
-        with self.assertRaises(Error):
-            mcp.execute(self.vault, 'export', {})
-
-    def test_stdio_tools_without_config(self):
-        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
-        with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run([sys.executable, '-m', 'vw_ssh.cli', '--home', directory, 'mcp', 'serve'],
-                input=json.dumps(request) + '\n', text=True, capture_output=True, check=True, timeout=10)
-            self.assertEqual({t['name'] for t in json.loads(result.stdout)['result']['tools']},
-                             {'search', 'read', 'create', 'update', 'delete'})
-            self.assertEqual(result.stderr, '')
 
 
 if __name__ == '__main__':

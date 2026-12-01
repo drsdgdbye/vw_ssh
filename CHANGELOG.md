@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Refresh a stale public key during `config` after verifying the rotated vault key.
+- Keep clearing SSH agents if one fails to respond during `lock`.
+- Reject oversized recovery archives before writing them.
+- Remove bundled login-management MCP and bulk loading. `load ALIAS` now always
+  names a connection; use `load --legacy` for a standalone identity.
+- Document running directly from a checkout and connecting through an agent's shell.
+
 ## 0.1.0
 
 - Standalone pipx package for Linux/macOS; no preconfigured personal data.

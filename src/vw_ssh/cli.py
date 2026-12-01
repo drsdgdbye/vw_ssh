@@ -1,4 +1,4 @@
-"""Console commands. MCP is imported only when explicitly requested."""
+"""Console commands for Vaultwarden-backed SSH."""
 import argparse
 import json
 import os
@@ -18,8 +18,9 @@ Daily use:
   vw-ssh unlock               Unlock until explicit lock (no time limit).
   vw-ssh discover             Show SSH record IDs/names/fingerprints, no secrets.
   vw-ssh discover --scopes    Show organization/collection IDs for optional allowlists.
-  vw-ssh config               Validate profiles, obtain missing public keys, generate SSH config.
-  vw-ssh load ALIAS|all        Load one/all connections; all silently skips failures.
+  vw-ssh config               Validate connections, refresh public keys, generate SSH config.
+  vw-ssh load ALIAS           Preload one connection (SSH also loads it on demand).
+  vw-ssh load --legacy        Load the optional standalone identity.
   vw-ssh status               loaded / unloaded / unavailable (not remote host health).
   vw-ssh lock                 Clear managed agents and session; existing SSH stays open.
   vw-ssh sync                 Refresh the isolated encrypted CLI cache.
@@ -28,7 +29,6 @@ Daily use:
   vw-ssh recover --check FILE Validate an archive without loading keys.
   vw-ssh recover FILE         Load archived keys offline for 12 hours.
   vw-ssh recover --restore FILE  Also restore portable config in a fresh --home.
-  vw-ssh mcp serve            Optional agent-profile MCP; never started automatically.
 
 Adding connections:
   1. Create an SSH-key item in your vault. Install its PUBLIC key on the server.
@@ -40,27 +40,24 @@ Adding connections:
   4. Verify server host keys independently and place them in known_hosts.
      ssh-keyscan only collects candidates; it does not establish trust.
   5. Run config; add its Include line BEFORE Host blocks in ~/.ssh/config.
-     Then: vw-ssh load example; ssh example
-  Use load legacy for an optional legacy-identity.json; it is not part of load all.
+     Then: ssh example
 
 Moving between machines (manual, never automatic):
   Run doctor for source paths. Copy connections.json, public/, known_hosts and optional
   legacy-identity.json through a trusted channel. On destination install, init, login,
-  unlock, place those files and run config. Recheck trust and item IDs if vault changed.
+  place those files and run config. Recheck trust and item IDs if vault changed.
   Do NOT copy session.json, bw/, sockets, PID files or generated ssh_config.
   --home DIR isolates every persistent file; socket names are derived from that home.
 
 Recovery lifecycle:
-  After adding/changing a key or host trust: sync, backup, recover --check FILE.
+  After adding/changing a key or host trust: backup, recover --check FILE.
   Keep older archives and a copy outside this machine; password outside the vault.
   Clean-machine example: vw-ssh --home /private/new-home recover --restore FILE
   Review restored profiles, add the generated Include, test SSH, then lock.
   Existing config is never overwritten by --restore; use a fresh home and merge manually.
   Recovery is not a server backup and does not restore account memberships or authorized_keys.
 
-Profiles:
-  Default "ssh" is independent of "agent". --profile agent init/login configures MCP
-  separately; set explicit organization/collection scopes. Agent unlock lasts 12 hours.
+Locking:
   The normal SSH session has no expiry and survives reboot until lock removes it.
   Same-OS-user processes are not a security boundary. Reboot removes agent memory only.
 '''
@@ -123,11 +120,12 @@ def doctor(paths):
 
 def main(argv=None):
     os.umask(0o077)
-    parser = argparse.ArgumentParser(description='SSH keys from Vaultwarden, without a required agent or MCP.',
+    parser = argparse.ArgumentParser(description='SSH keys from Vaultwarden for OpenSSH.',
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=GUIDE)
     parser.add_argument('--version', action='version', version=__version__)
     parser.add_argument('--home', help='Isolated application root (or VW_SSH_HOME)')
-    parser.add_argument('--profile', choices=['ssh', 'agent'], default='ssh')
+    # shortcut: accept only the old SSH profile flag; drop it when 0.1.0 configs no longer need to run.
+    parser.add_argument('--profile', choices=['ssh'], help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest='action')
     sub.add_parser('help')
     init = sub.add_parser('init')
@@ -139,7 +137,9 @@ def main(argv=None):
     discover = sub.add_parser('discover')
     discover.add_argument('--scopes', action='store_true')
     load = sub.add_parser('load')
-    load.add_argument('alias')
+    target = load.add_mutually_exclusive_group(required=True)
+    target.add_argument('alias', nargs='?')
+    target.add_argument('--legacy', action='store_true')
     proxy = sub.add_parser('proxy')
     proxy.add_argument('alias')
     backup = sub.add_parser('backup')
@@ -149,21 +149,16 @@ def main(argv=None):
     mode = recovery.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true')
     mode.add_argument('--restore', action='store_true')
-    mcp = sub.add_parser('mcp')
-    mcp.add_argument('mode', choices=['serve'])
     args = parser.parse_args(argv)
     if args.home:
         os.environ['VW_SSH_HOME'] = str(Path(args.home).expanduser().resolve())
-    paths = Paths('agent' if args.action == 'mcp' else args.profile)
+    paths = Paths()
     if args.action in {None, 'help'}:
         parser.print_help()
     elif args.action == 'init':
         initialize(paths, args.server, args.email, args.bw)
     elif args.action == 'doctor':
         doctor(paths)
-    elif args.action == 'mcp':
-        from .mcp import serve
-        serve(paths)
     elif args.action in {'backup', 'recover'}:
         from . import recovery
         if args.action == 'backup':
@@ -189,18 +184,20 @@ def main(argv=None):
             ssh.status(paths)
         elif args.action == 'lock':
             ssh.lock(paths)
-        elif args.action == 'load' and args.alias == 'all':
-            ssh.load_all(paths)
         else:
-            data = ssh.inventory(paths)
-            connection = ssh.legacy(paths) if args.alias == 'legacy' and args.action == 'load' else data.get(args.alias)
-            if connection is None:
-                raise Error('Unknown connection alias.')
+            if args.action == 'load' and args.legacy:
+                connection = ssh.legacy(paths)
+                if connection is None:
+                    raise Error('No legacy-identity.json configured.')
+            else:
+                connection = ssh.inventory(paths).get(args.alias)
+                if connection is None:
+                    raise Error('Unknown connection alias.')
             if args.action == 'proxy':
                 ssh.proxy(paths, connection)
             else:
                 ssh.ensure(paths, connection)
-                print(args.alias + ': loaded')
+                print((args.alias or 'legacy identity') + ': loaded')
 
 
 def entrypoint():
