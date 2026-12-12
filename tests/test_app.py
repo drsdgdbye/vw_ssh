@@ -52,7 +52,7 @@ class AppTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             cli.initialize(self.paths)
             cli.initialize(self.paths)
-            cli.main(['help'])
+            cli.main([])
         self.assertEqual(read_json(self.paths.config / 'connections.json'), {})
         self.assertEqual(len(list((self.paths.config / 'templates').glob('*.json'))), 3)
         for p in self.paths.config.rglob('*'):
@@ -75,6 +75,37 @@ class AppTests(unittest.TestCase):
         link.symlink_to(path)
         with self.assertRaises(Error):
             read_json(link)
+
+    def test_conflicting_init_and_empty_status(self):
+        with self.assertRaisesRegex(Error, 'conflicts'):
+            cli.initialize(self.paths, email='other@example.com')
+        with redirect_stdout(io.StringIO()) as output:
+            ssh.status(self.paths)
+        self.assertIn('Local session: absent', output.getvalue())
+        self.assertIn('Connections: 0', output.getvalue())
+
+    def test_unlock_reuses_session_and_rejects_wrong_account(self):
+        self.vault.save_session('dummy')
+        status = {'serverUrl': self.vault.config['server'], 'userEmail': self.vault.config['email'], 'status': 'unlocked'}
+        with patch.object(self.vault, 'run', return_value=status), patch('getpass.getpass') as prompt, redirect_stdout(io.StringIO()):
+            self.vault.authenticate()
+            status['userEmail'] = 'another@example.com'
+            with self.assertRaisesRegex(Error, 'Wrong account'):
+                self.vault.authenticate()
+            prompt.assert_not_called()
+
+    def test_proxy_rejects_changed_connection_before_load(self):
+        write_json(self.paths.config / 'connections.json', {'example': dict(self.c, port=22)})
+        with patch.object(ssh, 'proxy') as connect, self.assertRaisesRegex(Error, 'run vw-ssh config'):
+            cli.main(['proxy', 'example', ssh.revision(self.c)])
+        connect.assert_not_called()
+
+    def test_publish_never_replaces_empty_destination(self):
+        stage = private_dir(self.root / 'stage')
+        destination = private_dir(self.root / 'destination')
+        with self.assertRaises(FileExistsError):
+            recovery.publish(stage, destination)
+        self.assertTrue(stage.is_dir())
 
     def test_server_and_scope_validation(self):
         for server in ['http://vault.example.com', 'https://user:pass@vault.example.com', 'https://vault.example.com/?secret=x']:
@@ -121,10 +152,10 @@ class AppTests(unittest.TestCase):
                 self.vault.check()
 
     def test_authenticate_no_password_in_argv_or_stdout(self):
-        with patch.object(self.vault, 'run'), patch('getpass.getpass', return_value='DUMMY_PASSWORD'), \
+        with patch.object(self.vault, 'run', return_value={'status': 'unauthenticated'}), patch('getpass.getpass', return_value='DUMMY_PASSWORD'), \
              patch.object(vault.subprocess, 'run', return_value=Mock(returncode=0, stdout='DUMMY_TOKEN')) as run, \
              redirect_stdout(io.StringIO()) as output:
-            self.vault.authenticate('login')
+            self.vault.authenticate()
         self.assertNotIn('DUMMY_PASSWORD', str(run.call_args.args))
         self.assertNotIn('DUMMY_TOKEN', output.getvalue())
         self.assertEqual(read_json(self.paths.state / 'session.json'), {'token': 'DUMMY_TOKEN', 'expires': None})
@@ -204,11 +235,9 @@ class AppTests(unittest.TestCase):
                          {'one.sock', 'two.sock'})
 
     def test_real_agent_load_sign_and_lock_offline(self):
-        pids = []
         try:
             with ssh.agent_lock(self.paths):
                 ssh.load_material(self.paths, self.c, self.key)
-            pids.append(int((self.paths.runtime / 'example.pid').read_text()))
             public = self.root / 'test.pub'
             public.write_text(self.key['publicKey'])
             subprocess.run(['ssh-add', '-T', str(public)], env=ssh.agent_env(self.paths, self.c),
@@ -217,9 +246,52 @@ class AppTests(unittest.TestCase):
                 ssh.ensure(self.paths, self.c)
             with redirect_stdout(io.StringIO()):
                 ssh.lock(self.paths)
-            self.assertEqual(ssh.listing(self.paths, self.c).returncode, 1)
+            self.assertIn(ssh.listing(self.paths, self.c).returncode, (1, 2))
         finally:
             self.stop_agents(self.paths)
+
+    def test_real_rotation_and_lock_from_different_runtime(self):
+        self.addCleanup(self.stop_agents, self.paths)
+        rotated = material()
+        connection = dict(self.c, fingerprint=ssh.fingerprint(rotated['publicKey']))
+        with patch.object(vault.Vault, 'ssh_key', side_effect=[self.key, rotated]):
+            ssh.ensure(self.paths, self.c)
+            ssh.ensure(self.paths, connection)
+        keys = ssh.listing(self.paths, connection).stdout
+        self.assertIn(connection['fingerprint'], keys)
+        self.assertNotIn(self.c['fingerprint'], keys)
+        with patch.dict(os.environ, {'XDG_RUNTIME_DIR': str(self.root / 'other')}), redirect_stdout(io.StringIO()):
+            ssh.lock(Paths())
+        self.assertNotEqual(ssh.listing(self.paths, connection).returncode, 0)
+
+    def test_lock_does_not_claim_unreachable_socket_is_clear(self):
+        self.addCleanup(self.stop_agents, self.paths)
+        write_file(self.paths.runtime / 'lost.sock', '')
+        with patch.object(ssh.subprocess, 'run', return_value=Mock(returncode=2)), self.assertRaises(Error):
+            ssh.lock(self.paths)
+
+    def test_parallel_loads_share_one_fetch_and_lock_waits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.addCleanup(self.stop_agents, self.paths)
+        entered, release = threading.Event(), threading.Event()
+        def fetch(connection):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return self.key
+        with patch.object(vault.Vault, 'ssh_key', side_effect=fetch) as get, ThreadPoolExecutor(2) as pool:
+            first = pool.submit(ssh.ensure, self.paths, self.c)
+            self.assertTrue(entered.wait(5))
+            second = pool.submit(ssh.ensure, self.paths, self.c)
+            release.set()
+            first.result(timeout=10)
+            second.result(timeout=10)
+            get.assert_called_once()
+            with redirect_stdout(io.StringIO()):
+                with ssh.agent_lock(self.paths, 'example'):
+                    pending = pool.submit(ssh.lock, self.paths)
+                    self.assertFalse(pending.done())
+                pending.result(timeout=10)
+            self.assertNotEqual(ssh.listing(self.paths, self.c).returncode, 0)
 
     def stop_agents(self, paths):
         if paths.runtime.exists():
@@ -269,7 +341,7 @@ class AppTests(unittest.TestCase):
                         self.assertNotIn('PRIVATE KEY', p.read_text())
                 with redirect_stdout(io.StringIO()):
                     ssh.lock(cold)
-                self.assertTrue(all(ssh.listing(cold, {'keyName': p.stem}).returncode == 1 for p in (cold.config / 'public').glob('*.pub')))
+                self.assertTrue(all(ssh.listing(cold, {'keyName': p.stem}).returncode in (1, 2) for p in (cold.config / 'public').glob('*.pub')))
             finally:
                 self.stop_agents(cold)
 
@@ -279,13 +351,21 @@ class AppTests(unittest.TestCase):
                 self.make_archive()
         self.assertFalse((self.paths.data / 'recovery').exists())
 
+    def test_backup_fetches_shared_key_once(self):
+        write_json(self.paths.config / 'connections.json', {'a': self.c, 'b': dict(self.c, port=22)})
+        with patch.object(vault.Vault, 'check'), patch.object(vault.Vault, 'run'), \
+             patch.object(vault.Vault, 'ssh_key', return_value=self.key) as fetch, \
+             patch('getpass.getpass', return_value='dummy-recovery-password'), redirect_stdout(io.StringIO()):
+            recovery.backup(self.paths)
+        fetch.assert_called_once()
+
     def test_recovery_wrong_password_tamper_and_v1(self):
         archive = self.make_archive()
         with patch('getpass.getpass', return_value='wrong-password'):
             with self.assertRaises(Error):
                 recovery.decrypt(archive, self.paths)
         with patch('getpass.getpass', return_value='dummy-recovery-password'):
-            payload = recovery.decrypt(archive, self.paths)
+            payload, _ = recovery.decrypt(archive, self.paths)
         del payload['legacy']
         salt, nonce = os.urandom(16), os.urandom(12)
         encrypted = recovery.AESGCM(recovery.derive('dummy-recovery-password', salt)).encrypt(
@@ -293,7 +373,13 @@ class AppTests(unittest.TestCase):
         old = self.root / 'v1.enc'
         write_json(old, {'format': 'vw-ssh-recovery-v1', 'salt': salt.hex(), 'nonce': nonce.hex(), 'ciphertext': encrypted.hex()})
         with patch('getpass.getpass', return_value='dummy-recovery-password'):
-            self.assertEqual(len(recovery.validate_payload(recovery.decrypt(old, self.paths))), 2)
+            self.assertEqual(len(recovery.decrypt(old, self.paths)[1]), 2)
+            with patch.dict(os.environ, {'VW_SSH_HOME': str(self.root / 'v1home')}), \
+                 patch.object(ssh, 'load_material'), redirect_stdout(io.StringIO()):
+                cold = Paths()
+                self.addCleanup(self.stop_agents, cold)
+                recovery.recover(cold, old, restore=True, legacy_file=self.paths.config / 'legacy-identity.json')
+                self.assertEqual(ssh.legacy(cold), ssh.legacy(self.paths))
             try:
                 with patch.object(vault.Vault, 'run', side_effect=AssertionError('offline only')), redirect_stdout(io.StringIO()):
                     recovery.recover(self.paths, old)

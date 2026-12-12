@@ -4,14 +4,16 @@ import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shlex
+import select
 import socket
 import subprocess
 import sys
-import time
+import signal
 import uuid
 
 from cryptography.hazmat.primitives import serialization
@@ -102,17 +104,23 @@ def legacy(paths):
 def agent_env(paths, connection):
     sock = paths.runtime / (name(connection['keyName']) + '.sock')
     if len(os.fsencode(sock)) > 100:
-        raise Error('SSH socket path too long; use a shorter XDG_RUNTIME_DIR.')
+        raise Error('SSH socket path too long; shorten keyName.')
     return dict(os.environ, SSH_AUTH_SOCK=str(sock))
 
 
 @contextmanager
-def agent_lock(paths):
+def agent_lock(paths, key=None):
     private_dir(paths.runtime)
     with (paths.runtime / '.lock').open('a') as handle:
         os.chmod(handle.name, 0o600)
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        yield
+        if key is None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+        else:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            with (paths.runtime / (name(key) + '.lock')).open('a') as local:
+                fcntl.flock(local, fcntl.LOCK_EX)
+                yield
 
 
 def listing(paths, connection):
@@ -120,13 +128,22 @@ def listing(paths, connection):
                           text=True, capture_output=True, timeout=10)
 
 
-def load_material(paths, connection, material, *, ttl=None):
-    validate_material(material, connection['fingerprint'])
+def load_material(paths, connection, material, *, ttl=None, check=None):
+    # Callers verify the key against the pinned fingerprint before changing the agent.
     env = agent_env(paths, connection)
-    check = listing(paths, connection)
+    if check is None:
+        check = listing(paths, connection)
     if check.returncode == 2:
         sock = paths.runtime / (connection['keyName'] + '.sock')
-        sock.unlink(missing_ok=True)
+        if sock.exists():
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(2)
+                try:
+                    probe.connect(str(sock))
+                except ConnectionRefusedError:
+                    sock.unlink()
+                else:
+                    raise Error('Unable to query existing SSH agent.')
         result = subprocess.run(['ssh-agent', '-a', str(sock), '-s'], capture_output=True,
                                 text=True, check=True, timeout=10)
         match = re.search(r'SSH_AGENT_PID=(\d+)', result.stdout)
@@ -137,45 +154,83 @@ def load_material(paths, connection, material, *, ttl=None):
         raise Error('Unable to query managed SSH agent.')
     result = subprocess.run(['ssh-add', *(['-t', str(ttl)] if ttl is not None else []), '-'],
         input=material['privateKey'] + '\n', env=env, capture_output=True, text=True, timeout=15)
-    if result.returncode or connection['fingerprint'] not in listing(paths, connection).stdout:
+    if result.returncode:
         raise Error('SSH key load failed; details suppressed.')
-    (paths.runtime / (connection['keyName'] + '.failed')).unlink(missing_ok=True)
+    retain_key(env, connection['fingerprint'])
+
+
+def retain_key(env, expected):
+    keys = subprocess.run(['ssh-add', '-L'], env=env, text=True, capture_output=True,
+                          check=True, timeout=10).stdout.splitlines()
+    if not any(fingerprint(key) == expected for key in keys):
+        raise Error('SSH key load failed; details suppressed.')
+    for key in keys:
+        if fingerprint(key) != expected:
+            subprocess.run(['ssh-add', '-d', '-'], env=env, input=key + '\n', text=True,
+                           capture_output=True, check=True, timeout=10)
 
 
 def ensure(paths, connection):
     validate_connection(connection, identity='host' not in connection)
     from .vault import Vault
-    with agent_lock(paths):
-        marker = paths.runtime / (connection['keyName'] + '.failed')
-        try:
-            check = listing(paths, connection)
-            if check.returncode == 0 and connection['fingerprint'] in check.stdout:
-                marker.unlink(missing_ok=True)
-                return
-            vault = Vault(paths)
-            material = vault.ssh_key(connection)
-            session = read_json(paths.state / 'session.json')
-            ttl = None if session['expires'] is None else int(session['expires'] - time.time())
-            if ttl is not None and ttl < 1:
-                raise Error('Session expired.')
-            load_material(paths, connection, material, ttl=ttl)
-        except Exception:
-            write_file(marker, 'unavailable\n')
-            raise
+    with agent_lock(paths, connection['keyName']):
+        check = listing(paths, connection)
+        if check.returncode == 0 and connection['fingerprint'] in check.stdout:
+            if len(check.stdout.splitlines()) > 1:
+                retain_key(agent_env(paths, connection), connection['fingerprint'])
+            return
+        material = Vault(paths).ssh_key(connection)
+        load_material(paths, connection, material, check=check)
 
 
 def status(paths):
-    for alias, connection in inventory(paths).items():
+    data = inventory(paths)
+    print('Local session:', 'present' if (paths.state / 'session.json').is_file() else 'absent')
+    results = {}
+    loaded = set()
+    for alias, connection in data.items():
         try:
             name(alias)
             validate_connection(connection)
-            result = listing(paths, connection)
+            key = connection['keyName']
+            if key not in results:
+                results[key] = listing(paths, connection)
+            result = results[key]
             state = 'loaded' if result.returncode == 0 and connection['fingerprint'] in result.stdout else 'unloaded'
-            if (paths.runtime / (connection['keyName'] + '.failed')).exists():
+            if state == 'loaded':
+                loaded.add(connection['fingerprint'])
+            elif result.returncode == 2 and Path(agent_env(paths, connection)['SSH_AUTH_SOCK']).exists():
                 state = 'unavailable'
             print(alias, state, connection['fingerprint'])
         except (Error, KeyError, TypeError, OSError, subprocess.SubprocessError):
             print(str(alias).encode('unicode_escape').decode(), 'unavailable')
+    print(f'Connections: {len(data)}; loaded connection keys: {len(loaded)}')
+
+
+def stop_agent(sock):
+    # shortcut: clear keys only until a platform can pin and verify the process before signaling.
+    if not hasattr(os, 'pidfd_open') or not Path('/proc/self/cmdline').is_file():
+        return
+    pid_file = sock.with_suffix('.pid')
+    if not pid_file.is_file():
+        return
+    pid = int(pid_file.read_text())
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return
+    try:
+        proc = Path('/proc') / str(pid)
+        if proc.stat().st_uid != os.getuid() or (proc / 'comm').read_text().strip() != 'ssh-agent':
+            return
+        args = (proc / 'cmdline').read_bytes().split(b'\0')
+        if args == [b'ssh-agent', b'-a', os.fsencode(sock), b'-s', b'']:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+            if not select.select([fd], [], [], 2)[0]:
+                raise TimeoutError('SSH agent shutdown timed out.')
+            pid_file.unlink(missing_ok=True)
+    finally:
+        os.close(fd)
 
 
 def lock(paths):
@@ -183,15 +238,24 @@ def lock(paths):
     with agent_lock(paths):
         (paths.state / 'session.json').unlink(missing_ok=True)
         failed = False
-        for sock in paths.runtime.glob('*.sock'):
+        directories = {paths.runtime}
+        if sys.platform != 'darwin':
+            for base in (os.environ.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}'):
+                if base and (Path(base) / paths.runtime.name).exists():
+                    try:
+                        directories.add(private_dir(Path(base) / paths.runtime.name))
+                    except (Error, OSError):
+                        failed = True
+        for sock in (s for directory in directories for s in directory.glob('*.sock')):
             try:
                 result = subprocess.run(['ssh-add', '-D'], env=dict(os.environ, SSH_AUTH_SOCK=str(sock)),
                                         capture_output=True, timeout=10)
-                failed |= result.returncode not in {0, 2}
-            except (OSError, subprocess.SubprocessError):
+                if result.returncode:
+                    failed |= result.returncode != 2 or sock.exists()
+                else:
+                    stop_agent(sock)
+            except (OSError, ValueError, subprocess.SubprocessError):
                 failed = True
-        for marker in paths.runtime.glob('*.failed'):
-            marker.unlink(missing_ok=True)
         # A recovered offline home has no CLI login to lock.
         if (paths.config / 'config.json').exists() and (paths.state / 'bw').exists():
             Vault(paths).run(['lock'], authenticated=False)
@@ -200,8 +264,12 @@ def lock(paths):
     print('Locked. Existing SSH connections remain open.')
 
 
+def revision(connection):
+    return hashlib.sha256(json.dumps(connection, sort_keys=True).encode()).hexdigest()
+
+
 def config_text(paths, data):
-    command = [sys.executable, '-m', 'vw_ssh.cli']
+    command = [sys.executable, '-P', '-m', 'vw_ssh.cli']
     if os.environ.get('VW_SSH_HOME'):
         command += ['--home', str(Path(os.environ['VW_SSH_HOME']).expanduser().resolve())]
     lines = ['# Generated by vw-ssh config. Edit connections.json, not this file.']
@@ -217,7 +285,7 @@ def config_text(paths, data):
             f'    UserKnownHostsFile {quote(paths.config / "known_hosts")}',
             f'    IdentityFile {quote(paths.config / "public" / (c["keyName"] + ".pub"))}',
             f'    IdentityAgent {quote(agent_env(paths, c)["SSH_AUTH_SOCK"])}',
-            '    ProxyCommand ' + shlex.join(command + ['proxy', alias]).replace('%', '%%'),
+            '    ProxyCommand ' + shlex.join(command + ['proxy', alias, revision(c)]).replace('%', '%%'),
             '    ProxyUseFdpass yes', '    ServerAliveInterval 30', '    ServerAliveCountMax 3',
             '    ControlMaster no']
         if c.get('forwards'):

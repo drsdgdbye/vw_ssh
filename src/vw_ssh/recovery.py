@@ -3,7 +3,8 @@ import getpass
 import json
 import os
 from pathlib import Path
-import shutil
+import ctypes
+import sys
 import tempfile
 import time
 
@@ -62,7 +63,8 @@ def backup(paths, output=None):
         raise Error('No keys configured; refusing an empty backup.')
     items = {}
     for c in selected:
-        items[c['itemId']] = vault.ssh_key(c)
+        if c['itemId'] not in items:
+            items[c['itemId']] = vault.ssh_key(c)
     portable = dict(vault.config, bw='bw')
     payload = {'connections': data, 'legacy': old, 'keys': items, 'config': portable,
                'known_hosts': (paths.config / 'known_hosts').read_text()}
@@ -89,7 +91,7 @@ def backup(paths, output=None):
     return path
 
 
-def decrypt(path, paths):
+def decrypt(path, paths, legacy_file=None):
     path = Path(path).expanduser()
     if path.stat().st_size > MAX_ARCHIVE_BYTES:
         raise Error('Recovery archive exceeds the 32 MiB limit.')
@@ -108,17 +110,30 @@ def decrypt(path, paths):
     if format_name == 'vw-ssh-recovery-v1' and 'legacy' not in payload:
         extra = set(payload['keys']) - {c['itemId'] for c in payload['connections'].values()}
         if extra:
-            metadata = paths.config / 'legacy-identity.json'
+            metadata = Path(legacy_file) if legacy_file else paths.config / 'legacy-identity.json'
             if not metadata.exists():
-                raise Error('Old v1 archive needs legacy-identity.json. Use --home pointing to metadata or create a new archive.')
+                raise Error('Old v1 archive needs --legacy-file /path/to/legacy-identity.json.')
             payload['legacy'] = read_json(metadata)
-    validate_payload(payload)
-    return payload
+    return payload, validate_payload(payload)
 
 
-def recover(paths, archive, *, check=False, restore=False):
-    payload = decrypt(archive, paths)
-    selected = validate_payload(payload)
+def publish(stage, destination):
+    # os.rename can replace an existing empty directory. Require exclusive rename.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(stage), os.fsencode(destination)
+    if sys.platform == 'darwin':
+        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    elif hasattr(libc, 'renameat2'):
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise Error('Exclusive directory rename is unavailable on this system.')
+    if result:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def recover(paths, archive, *, check=False, restore=False, legacy_file=None):
+    payload, selected = decrypt(archive, paths, legacy_file)
     if check:
         print(f'Archive valid: {len(selected)} identities; no files changed, no agents started.')
         return
@@ -139,8 +154,7 @@ def recover(paths, archive, *, check=False, restore=False):
                 write_json(stage / 'config.json', dict(payload['config'], bw='bw'))
             write_file(stage / 'known_hosts', payload['known_hosts'])
             write_file(stage / 'ssh_config', ssh.config_text(paths, payload['connections']))
-            # copytree exclusively creates the destination, including against concurrent init.
-            shutil.copytree(stage, paths.config)
+            publish(stage, paths.config)
         print('Portable configuration restored. Add the generated Include manually; login again for online vault access.')
     with ssh.agent_lock(paths):
         for c in selected:

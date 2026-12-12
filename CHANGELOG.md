@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+- Before switching versions, lock the previous installation in its original environment.
+  Run `unlock` and regenerate `ssh_config` with `config` after upgrading.
+- `unlock` now handles first login; `login` is an alias. Use `--help` instead of `help`.
+- Reject stale connection settings, isolate Python module lookup from the current directory,
+  replace rotated agent identities, and coordinate parallel loads and locking.
+- Report local session presence and loaded keys. Use stable socket paths across shells.
+- Restore atomically, support `recover --legacy-file` for incomplete v1 archives,
+  fetch shared backup keys once, and limit release processing to current artifacts.
+
 ## 0.2.0
 
 - Refresh a stale public key during `config` after verifying the rotated vault key.

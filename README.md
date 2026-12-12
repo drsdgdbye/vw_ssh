@@ -52,20 +52,20 @@ sudo apt install pipx openssh-client
 pipx ensurepath
 ```
 
-Install the wheel downloaded from [GitHub Releases](https://github.com/drsdgdbye/vw_ssh/releases/tag/v0.2.0):
+Install the wheel downloaded from [GitHub Releases](https://github.com/drsdgdbye/vw_ssh/releases/tag/v0.3.0):
 
 ```sh
-pipx install ./vw_ssh-0.2.0-py3-none-any.whl
-vw-ssh help
+pipx install ./vw_ssh-0.3.0-py3-none-any.whl
+vw-ssh --help
 ```
 
 Or install directly from the pinned GitHub tag:
 
 ```sh
-pipx install "git+https://github.com/drsdgdbye/vw_ssh.git@v0.2.0"
+pipx install "git+https://github.com/drsdgdbye/vw_ssh.git@v0.3.0"
 ```
 
-For GitHub SSH access, use `git+ssh://git@github.com/drsdgdbye/vw_ssh.git@v0.2.0`.
+For GitHub SSH access, use `git+ssh://git@github.com/drsdgdbye/vw_ssh.git@v0.3.0`.
 Alternatively clone the repository, check out the release tag, then `pipx install .`.
 Do not install an unreviewed branch with access to your vault.
 
@@ -78,7 +78,7 @@ npm install -g @bitwarden/cli@2026.10.1
 ```
 
 An official native `bw` executable also works; Node is only needed for the npm
-build. OpenSSH `ssh`, `ssh-agent`, `ssh-add`, `ssh-keygen` and `ProxyUseFdpass`
+build. OpenSSH `ssh`, `ssh-agent`, `ssh-add` and `ProxyUseFdpass`
 support are required. Run `vw-ssh doctor` to inspect prerequisites. Node builds
 use a private compile cache when supported by Node; native CLI builds ignore it.
 
@@ -86,11 +86,11 @@ use a private compile cache when supported by Node; native CLI builds ignore it.
 
 Use a Python 3.11+ interpreter with `cryptography>=43,<47` available. Point
 `PYTHONPATH` at the absolute `src` directory and replace `vw-ssh` in the examples
-below with `python3 -m vw_ssh.cli`:
+below with `python3 -P -m vw_ssh.cli`:
 
 ```sh
 export PYTHONPATH=/absolute/path/to/vw-ssh/src
-python3 -m vw_ssh.cli help
+python3 -P -m vw_ssh.cli --help
 ```
 
 After configuring a connection, give the agent the alias and have it run OpenSSH
@@ -108,8 +108,7 @@ The same applies to `scp` and `rsync`. No MCP setup is needed.
 
 ```sh
 vw-ssh init
-vw-ssh doctor
-vw-ssh login
+vw-ssh unlock
 vw-ssh discover
 ```
 
@@ -119,7 +118,8 @@ profile, empty connection registry and **inactive example templates**. Repeating
 The master password and CLI-supported 2FA are entered locally in your terminal.
 No GUI/desktop application is required. No master password is saved.
 
-If you are already logged in, use `vw-ssh unlock`. The normal SSH profile remains
+`unlock` signs in on first use and reuses an unlocked session. `login` is a
+compatibility alias. The SSH profile remains
 unlocked **until explicit `vw-ssh lock`**. Its session file survives reboot; agent
 memory does not.
 
@@ -132,7 +132,7 @@ vw-ssh --home /private/test-home status
 
 `VW_SSH_HOME` is equivalent to `--home`. It isolates all persistent files and
 selects a different runtime socket namespace. Never point it at another app's
-configuration. `help` works before configuration or vault access.
+configuration. `--help` works before configuration or vault access.
 
 ## Files and directories
 
@@ -143,7 +143,7 @@ configuration. `help` works before configuration or vault access.
 | Configuration | `$XDG_CONFIG_HOME/vw-ssh/ssh` or `~/.config/vw-ssh/ssh` | `~/Library/Application Support/vw-ssh/config/ssh` |
 | State | `$XDG_STATE_HOME/vw-ssh/ssh` or `~/.local/state/vw-ssh/ssh` | `~/Library/Application Support/vw-ssh/state/ssh` |
 | Data/archives | `$XDG_DATA_HOME/vw-ssh/ssh` or `~/.local/share/vw-ssh/ssh` | `~/Library/Application Support/vw-ssh/data/ssh` |
-| Runtime | private short `vws-UID-HASH` under `$XDG_RUNTIME_DIR` or `/tmp` | private short `/tmp/vws-UID-HASH` |
+| Runtime | private `/tmp/vws-UID-HASH` | private `/tmp/vws-UID-HASH` |
 
 With `--home DIR`: `DIR/config/ssh`, `DIR/state/ssh`, `DIR/data/ssh`.
 
@@ -156,10 +156,10 @@ With `--home DIR`: `DIR/config/ssh`, `DIR/state/ssh`, `DIR/data/ssh`.
 | `public/KEY.pub` | Public key matching a pinned fingerprint | config or recovery |
 | `ssh_config` | Machine-specific generated OpenSSH configuration | config or recovery |
 | `legacy-identity.json` | Optional identity without a destination host | user |
-| State `bw/` | Isolated official CLI encrypted cache and authentication state | login/sync |
-| State `session.json` | Sensitive decryption session; 0600 | login/unlock |
+| State `bw/` | Isolated official CLI encrypted cache and authentication state | unlock/sync |
+| State `session.json` | Sensitive decryption session; 0600 | unlock |
 | State `node-compile-cache/` | Compiled CLI code, not vault exports | CLI environment |
-| Runtime `*.sock`, `*.pid`, `*.failed`, `.lock` | Managed agents, errors, process coordination | load/recover |
+| Runtime `*.sock`, `*.pid`, `*.lock`, `.lock` | Managed agents and process coordination | load/recover |
 | Data `recovery/*.json.enc` | Versioned encrypted copies | backup |
 
 Directories are 0700 and generated files 0600. Do not commit personal runtime
@@ -210,9 +210,13 @@ in its matching organization. Leave `scopes` empty to use personal-vault keys.
 6. Check:
 
 ```sh
-vw-ssh doctor
 ssh example-server
 ```
+
+After changing a connection, rerun `vw-ssh config` before connecting. For rotation,
+run `discover`, update the item and fingerprint for all aliases sharing the key,
+run `config`, then `load ALIAS` to replace the loaded identity. Use `lock` first
+if the old identity must be removed immediately, then `unlock` before discovery.
 
 `scp` and `rsync` using these aliases use the same keys. Never put private keys,
 passwords or arbitrary `ProxyCommand` text in connection profiles.
@@ -239,20 +243,22 @@ an occupied port. Automatic reconnection is not provided.
 ```sh
 vw-ssh unlock
 ssh example-server
-vw-ssh status
 vw-ssh lock
 ```
 
 Keys load on demand when SSH connects. To preload a particular connection,
 run `vw-ssh load ALIAS`. Loaded keys work offline without calling the vault.
-`status` reports:
+`status` shows local session file presence (not server availability), the number
+of connections and distinct loaded connection fingerprints, and each alias:
 
 - `loaded`: the pinned identity is present in its agent.
 - `unloaded`: it is not loaded.
-- `unavailable`: the last load failed or the profile is invalid. This is **not**
-  a remote server health check. Successful load or lock clears the failure marker.
+- `unavailable`: invalid profile or an agent that cannot be queried.
 
 `lock` removes the profile's session and clears **only its managed agents**.
+On Linux it also stops managed agents when it can verify and pin the process.
+Otherwise the empty agent may remain running. An unreachable socket is reported
+as a failure, not proof that the agent is empty.
 It does not close established SSH sessions/tunnels, lock the desktop vault, clear
 another `--home`, or erase keys already copied elsewhere. Reboot clears agent
 memory, not the persistent no-expiry SSH session. Use explicit lock.
@@ -268,7 +274,7 @@ The utility never transfers anything automatically.
 1. Source: run `doctor`; select `connections.json`, `public/`, verified
    `known_hosts`, and optional `legacy-identity.json` from its configuration path.
    These contain no private keys, but reveal infrastructure; use a trusted channel.
-2. Destination: make the package and `bw` available; run `init` and `login` for
+2. Destination: make the package and `bw` available; run `init` and `unlock` for
    the intended account/server. Obtain vault access independently.
 3. Place the selected files in the destination configuration directory (0700
    directories/0600 files), reviewing conflicts rather than overwriting blindly.
@@ -286,7 +292,6 @@ item IDs may change; run `discover` and explicitly remap profiles by fingerprint
 
 ```sh
 vw-ssh backup
-vw-ssh recover --check /path/to/archive.json.enc
 ```
 
 `backup` performs its own sync, gathers every configured SSH identity and optional
@@ -332,8 +337,8 @@ ciphertext, mismatched keys and unsafe names are rejected before restoration.
 Online access after recovery requires a new login; no session is in the archive.
 
 v1 archives can be read. Older v1 archives that omitted legacy metadata require
-a private `legacy-identity.json` in the selected source configuration; they cannot
-reconstruct omitted metadata. Prefer creating v2 while the vault is available.
+a private `legacy-identity.json`. Pass `--legacy-file /path/to/legacy-identity.json`
+to `recover` when restoring into a fresh home. Do not initialize the destination first.
 v1 has no vault settings, so offline SSH recovery can work but a later online
 login requires `init`.
 
@@ -342,7 +347,12 @@ replace the source archive until an independently stored replacement is verified
 
 ## Upgrade, diagnostics, uninstall
 
-Install the newer wheel or Git tag as shown above. Then run `vw-ssh config` to
+Before upgrading, run `vw-ssh lock` with the old version in each original runtime
+environment. From 0.1.0, stop any bundled MCP client, run `vw-ssh --profile agent lock`
+with **0.1.0**, and remove its MCP entry. Replace `load all` with on-demand loading
+and `load legacy` with `load --legacy` for a standalone identity.
+
+After upgrading, run `vw-ssh unlock` and `vw-ssh config` to
 regenerate Python/installation paths. Keep a verified archive before changes. A
 copied old `ssh -F` configuration must be regenerated with its matching helper.
 Run `doctor` and inspect `status`; do not enable shell tracing around passwords.
@@ -350,10 +360,7 @@ CLI error bodies are suppressed deliberately. `lock` before returning to an olde
 version if session formats differ. No daemon/autostart or remote server changes
 are installed.
 
-From 0.1.0: replace `load all` with on-demand loading and use `load --legacy`
-for the standalone identity. If you enabled the old login-management MCP, stop
-the client, run `vw-ssh --profile agent lock` with **0.1.0**, and remove its MCP
-entry before upgrading. Existing SSH settings and archives are still supported.
+Older generated SSH configurations lack connection fingerprints and must be regenerated.
 
 Uninstall: lock each used `--home`, remove only the Include you added, then
 `pipx uninstall vw-ssh`. User configurations and encrypted archives are retained

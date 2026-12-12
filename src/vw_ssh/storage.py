@@ -71,8 +71,7 @@ class Paths:
             data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'vw-ssh'
         self.config, self.state, self.data = (p / 'ssh' for p in (config, state, data))
         digest = hashlib.sha256(str(self.config).encode()).hexdigest()[:12]
-        base = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) if sys.platform != 'darwin' else Path('/tmp')
-        self.runtime = base / f'vws-{os.getuid()}-{digest}'
+        self.runtime = Path('/tmp') / f'vws-{os.getuid()}-{digest}'
 
     def create(self):
         for path in [self.config, self.state, self.data, self.config / 'public', self.config / 'templates']:

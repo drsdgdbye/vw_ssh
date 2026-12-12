@@ -24,4 +24,4 @@ jobs:
           export PIPX_BIN_DIR="$RUNNER_TEMP/vws-bin"
           python -m pipx install dist/*.whl
           "$PIPX_BIN_DIR/vw-ssh" --home "$RUNNER_TEMP/vws-home" init --server https://vault.example.com --email user@example.com
-          "$PIPX_BIN_DIR/vw-ssh" help
+          "$PIPX_BIN_DIR/vw-ssh" --help

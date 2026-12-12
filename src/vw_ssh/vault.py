@@ -1,5 +1,4 @@
 """Official Password Manager CLI and its isolated local session."""
-import base64
 import getpass
 import os
 import subprocess
@@ -34,7 +33,10 @@ def validate_config(config):
 class Vault:
     def __init__(self, paths):
         self.paths = paths
-        self.config = validate_config(read_json(paths.config / 'config.json'))
+        try:
+            self.config = validate_config(read_json(paths.config / 'config.json'))
+        except FileNotFoundError:
+            raise Error('Not initialized; run vw-ssh init.') from None
 
     def environment(self):
         private_dir(self.paths.state)
@@ -55,18 +57,18 @@ class Vault:
     def save_session(self, token):
         write_json(self.paths.state / 'session.json', {'token': token, 'expires': None})
 
-    def run(self, args, value=None, *, authenticated=True):
+    def run(self, args, *, authenticated=True):
         import json
         env = self.environment()
         env['BW_NOINTERACTION'] = 'true'
         if authenticated:
             env['BW_SESSION'] = self.token()
         result = subprocess.run([self.config['bw'], *args], env=env,
-            input=base64.b64encode(json.dumps(value).encode()).decode() if value is not None else '',
+            input='',
             text=True, capture_output=True, timeout=60)
         if result.returncode:
             raise Error('Bitwarden CLI failed; check login, permissions and connectivity. Details suppressed.')
-        if args[0] in {'sync', 'delete', 'lock', 'config'}:
+        if args[0] in {'sync', 'lock', 'config'}:
             return None
         try:
             return json.loads(result.stdout)
@@ -75,18 +77,35 @@ class Vault:
 
     def check(self):
         status = self.run(['status'])
-        if (status.get('serverUrl') or '').rstrip('/') != self.config['server'].rstrip('/') or status.get('status') != 'unlocked':
-            raise Error('Wrong server or locked vault.')
+        self.check_account(status)
+        if status.get('status') != 'unlocked':
+            raise Error('Vault locked; run vw-ssh unlock.')
+
+    def check_account(self, status):
+        if (status.get('serverUrl') or '').rstrip('/') != self.config['server'].rstrip('/'):
+            raise Error('Wrong server in the isolated CLI profile.')
         if (status.get('userEmail') or '').casefold() != self.config['email'].casefold():
             raise Error('Wrong account in the isolated CLI profile.')
 
-    def authenticate(self, action):
-        if action == 'login':
+    def authenticate(self):
+        active = (self.paths.state / 'session.json').exists()
+        if active:
+            try:
+                self.token()
+            except Error:
+                active = False
+        status = self.run(['status'], authenticated=active)
+        if status.get('status') == 'unauthenticated':
+            action = 'login'
             self.run(['config', 'server', self.config['server']], authenticated=False)
         else:
-            status = self.run(['status'], authenticated=False)
-            if (status.get('serverUrl') or '').rstrip('/') != self.config['server'].rstrip('/'):
-                raise Error('Wrong server; run login in this profile.')
+            self.check_account(status)
+            if active and status.get('status') == 'unlocked':
+                print('Already unlocked.')
+                return
+            if status.get('status') not in {'locked', 'unlocked'}:
+                raise Error('Unexpected vault status.')
+            action = 'unlock'
         env = self.environment()
         env['VW_SSH_PASSWORD'] = getpass.getpass('Master password: ')
         args = [action, '--raw', '--passwordenv', 'VW_SSH_PASSWORD']
