@@ -189,6 +189,52 @@ class AppTests(unittest.TestCase):
             with self.assertRaises(Error):
                 ssh.validate_connection(dict(self.c, **bad))
 
+    def test_dotted_alias_and_jump(self):
+        gateway_key = material()
+        gateway = dict(self.c, host='gateway.example.org', keyName='gateway', itemId=OTHER,
+                       fingerprint=ssh.fingerprint(gateway_key['publicKey']))
+        target = dict(self.c, jump='gate.example', host='2001:db8::1')
+        data = {'git.example': target, 'gate.example': gateway}
+        write_json(self.paths.config / 'connections.json', data)
+        for profile, key in [(gateway, gateway_key), (target, self.key)]:
+            write_file(self.paths.config / 'public' / (profile['keyName'] + '.pub'), key['publicKey'])
+        with redirect_stdout(io.StringIO()):
+            ssh.generate_config(self.paths)
+        config = str(self.paths.config / 'ssh_config')
+        for alias, fdpass in [('git.example', 'no'), ('gate.example', 'yes')]:
+            result = subprocess.run(['ssh', '-G', '-F', config, alias], timeout=10,
+                                    capture_output=True, text=True, check=True)
+            self.assertIn('proxyusefdpass ' + fdpass, result.stdout)
+            self.assertIn('proxy ' + alias + ' ' + ssh.revision(data[alias]), result.stdout)
+        with patch.object(ssh, 'ensure') as ensure, patch.object(os, 'execlp', side_effect=SystemExit) as execute:
+            with self.assertRaises(SystemExit):
+                cli.main(['proxy', 'git.example', ssh.revision(target)])
+            ensure.assert_called_once_with(unittest.mock.ANY, target)
+            execute.assert_called_once_with('ssh', 'ssh', '-F', config, '-o', 'ClearAllForwardings=yes',
+                                            '-W', '[2001:db8::1]:2222', 'gate.example')
+        with patch.object(ssh, 'ensure', side_effect=Error('locked')), patch.object(os, 'execlp') as execute:
+            with self.assertRaises(Error):
+                ssh.proxy(self.paths, target)
+            execute.assert_not_called()
+
+    def test_reject_bad_aliases_and_jump_graphs_before_writes(self):
+        for alias in ['.host', 'host.', 'a..b', 'a.*', 'a.\nb', '-F', 'a.b;whoami']:
+            with self.subTest(alias=alias), self.assertRaises(Error):
+                ssh.validate_registry({alias: self.c})
+        for field in ('user', 'keyName'):
+            with self.assertRaises(Error):
+                ssh.validate_connection(dict(self.c, **{field: 'a.b'}))
+        for data in [{'a': self.c, 'A': self.c}, {'a': dict(self.c, jump='missing')},
+                     {'a': dict(self.c, jump='a')}, {'a': dict(self.c, jump='-F')},
+                     {'a': dict(self.c, jump='b'), 'b': dict(self.c, jump='a')},
+                     {'a': dict(self.c, jump='b'), 'b': dict(self.c, jump='c'), 'c': self.c}]:
+            write_json(self.paths.config / 'connections.json', data)
+            with self.assertRaises(Error):
+                ssh.generate_config(self.paths)
+            self.assertFalse((self.paths.config / 'ssh_config').exists())
+            with self.assertRaises(Error):
+                recovery.validate_payload({'connections': data, 'keys': {ITEM: self.key}, 'known_hosts': ''})
+
     def test_config_refreshes_rotated_public_key(self):
         public = self.paths.config / 'public/example.pub'
         write_file(public, self.key['publicKey'])
@@ -306,8 +352,8 @@ class AppTests(unittest.TestCase):
             import shutil
             shutil.rmtree(paths.runtime, onerror=missing_only)
 
-    def make_archive(self):
-        write_json(self.paths.config / 'connections.json', {'example': self.c})
+    def make_archive(self, profiles=None):
+        write_json(self.paths.config / 'connections.json', profiles or {'example': self.c})
         old_key = material()
         old = {'keyName': 'old-key', 'itemId': OTHER, 'fingerprint': ssh.fingerprint(old_key['publicKey'])}
         write_json(self.paths.config / 'legacy-identity.json', old)
@@ -318,7 +364,8 @@ class AppTests(unittest.TestCase):
         return archive
 
     def test_cold_recovery_clean_home_new_archive_real_agents(self):
-        archive = self.make_archive()
+        profiles = {'gate': self.c, 'git.example': dict(self.c, host='git.example', jump='gate')}
+        archive = self.make_archive(profiles)
         with patch.dict(os.environ, {'VW_SSH_HOME': str(self.root / 'cold home')}):
             cold = Paths()
             try:
@@ -328,6 +375,8 @@ class AppTests(unittest.TestCase):
                     self.assertFalse(cold.config.exists())
                     recovery.recover(cold, archive, restore=True)
                 self.assertEqual(len(list(cold.runtime.glob('*.pid'))), 2)
+                self.assertEqual(ssh.connections(cold), profiles)
+                self.assertIn('Host git.example', (cold.config / 'ssh_config').read_text())
                 for public in (cold.config / 'public').glob('*.pub'):
                     c = {'keyName': public.stem}
                     subprocess.run(['ssh-add', '-T', str(public)], env=ssh.agent_env(cold, c),

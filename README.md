@@ -190,8 +190,10 @@ files or archives. Same-Unix-user processes are not a security boundary.
 ```
 
 The displayed UUID and fingerprint are illustrative, not runnable credentials.
-Aliases, key names and usernames accept letters/digits/underscore/hyphen, max 48
-characters. Multiple aliases may share a `keyName` only for the same item and
+Key names and usernames accept letters/digits/underscore/hyphen, max 48
+characters, starting with a letter or digit. Aliases may also join such labels
+with dots (`git.example.org`), up to 253 characters in total. Aliases must be
+unique ignoring case. Multiple aliases may share a `keyName` only for the same item and
 fingerprint. Port defaults to 22. IPv6 hosts are unbracketed in `host`.
 
 For an optional SSH-key allowlist, use `vw-ssh discover --scopes` to find
@@ -220,6 +222,20 @@ if the old identity must be removed immediately, then `unlock` before discovery.
 
 `scp` and `rsync` using these aliases use the same keys. Never put private keys,
 passwords or arbitrary `ProxyCommand` text in connection profiles.
+
+### One SSH jump host
+
+Add a normal direct gateway profile, e.g. `gateway`, then add `"jump": "gateway"`
+to the target profile. Use the exact alias, not a command or a hostname outside
+the registry. Set the target's `host` to an address reachable from the gateway.
+Trust both host keys independently in the managed `known_hosts`, then rerun
+`vw-ssh config`. Connect as usual: `ssh target.example.org`.
+
+The target helper loads its identity and replaces itself with OpenSSH `-W`
+using the managed `ssh_config`. The gateway uses its own direct profile and
+agent. No agent forwarding is required. Gateway forwards are suppressed on
+this path; target forwards still work. Missing gateways, cycles and additional
+hops are rejected. Regenerate the config after changing either profile.
 
 ### Existing keys, legacy identity and tunnels
 

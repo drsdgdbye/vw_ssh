@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Support dotted SSH aliases, including in recovery archives. Reject aliases
+  differing only by case to avoid ambiguous OpenSSH Host matches.
+- Support one managed SSH gateway via the optional `jump` alias. Regenerate
+  SSH configuration after changing profiles.
+
 ## 0.3.0
 
 - Before switching versions, lock the previous installation in its original environment.

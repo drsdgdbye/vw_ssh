@@ -154,7 +154,7 @@ def main(argv=None):
                 if connection is None:
                     raise Error('No legacy-identity.json configured.')
             else:
-                connection = ssh.inventory(paths).get(args.alias)
+                connection = ssh.connections(paths).get(args.alias)
                 if connection is None:
                     raise Error('Unknown connection alias.')
             if args.action == 'proxy':
