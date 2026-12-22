@@ -52,20 +52,20 @@ sudo apt install pipx openssh-client
 pipx ensurepath
 ```
 
-Install the wheel downloaded from [GitHub Releases](https://github.com/drsdgdbye/vw_ssh/releases/tag/v0.3.0):
+Install the wheel downloaded from [GitHub Releases](https://github.com/drsdgdbye/vw_ssh/releases/tag/v0.4.0):
 
 ```sh
-pipx install ./vw_ssh-0.3.0-py3-none-any.whl
+pipx install ./vw_ssh-0.4.0-py3-none-any.whl
 vw-ssh --help
 ```
 
 Or install directly from the pinned GitHub tag:
 
 ```sh
-pipx install "git+https://github.com/drsdgdbye/vw_ssh.git@v0.3.0"
+pipx install "git+https://github.com/drsdgdbye/vw_ssh.git@v0.4.0"
 ```
 
-For GitHub SSH access, use `git+ssh://git@github.com/drsdgdbye/vw_ssh.git@v0.3.0`.
+For GitHub SSH access, use `git+ssh://git@github.com/drsdgdbye/vw_ssh.git@v0.4.0`.
 Alternatively clone the repository, check out the release tag, then `pipx install .`.
 Do not install an unreviewed branch with access to your vault.
 

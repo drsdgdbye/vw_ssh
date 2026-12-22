@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Support dotted SSH aliases, including in recovery archives. Reject aliases
   differing only by case to avoid ambiguous OpenSSH Host matches.
