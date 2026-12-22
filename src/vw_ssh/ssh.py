@@ -46,9 +46,16 @@ def port(value):
     return value
 
 
+def validate_alias(alias):
+    if not isinstance(alias, str) or len(alias) > 253:
+        raise Error('Invalid SSH alias.')
+    for label in alias.split('.'):
+        name(label)
+
+
 def validate_connection(connection, *, identity=False):
     required = {'keyName', 'itemId', 'fingerprint'} | (set() if identity else {'host', 'user'})
-    allowed = required | (set() if identity else {'port', 'forwards'})
+    allowed = required | (set() if identity else {'port', 'forwards', 'jump'})
     if not isinstance(connection, dict) or not required <= connection.keys() or connection.keys() - allowed:
         raise Error('Invalid connection fields; use the templates.')
     name(connection['keyName'])
@@ -60,6 +67,8 @@ def validate_connection(connection, *, identity=False):
     if not isinstance(connection['fingerprint'], str) or not re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', connection['fingerprint']):
         raise Error('A SHA256 SSH fingerprint is required.')
     if not identity:
+        if 'jump' in connection:
+            validate_alias(connection['jump'])
         if not isinstance(connection['host'], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:%_-]*', connection['host']):
             raise Error('Invalid host; use a hostname, IPv4 or unbracketed IPv6 address.')
         name(connection['user'])
@@ -83,17 +92,34 @@ def inventory(paths):
     return data
 
 
-def connections(paths):
-    data = inventory(paths)
+def validate_profile(data, alias):
+    validate_alias(alias)
+    connection = validate_connection(data[alias])
+    if 'jump' in connection:
+        gateway = data.get(connection['jump'])
+        if not isinstance(gateway, dict) or 'jump' in gateway:
+            raise Error('Jump must reference an existing direct profile.')
+        validate_connection(gateway)
+    return connection
+
+
+def validate_registry(data):
     used = {}
+    aliases = set()
     for alias, connection in data.items():
-        name(alias)
-        validate_connection(connection)
+        validate_profile(data, alias)
+        if alias.lower() in aliases:
+            raise Error('SSH aliases must be unique ignoring case.')
+        aliases.add(alias.lower())
         signature = connection['itemId'], connection['fingerprint']
         if connection['keyName'] in used and used[connection['keyName']] != signature:
             raise Error('Profiles sharing keyName must select the same item and fingerprint.')
         used[connection['keyName']] = signature
     return data
+
+
+def connections(paths):
+    return validate_registry(inventory(paths))
 
 
 def legacy(paths):
@@ -190,8 +216,7 @@ def status(paths):
     loaded = set()
     for alias, connection in data.items():
         try:
-            name(alias)
-            validate_connection(connection)
+            validate_profile(data, alias)
             key = connection['keyName']
             if key not in results:
                 results[key] = listing(paths, connection)
@@ -286,7 +311,8 @@ def config_text(paths, data):
             f'    IdentityFile {quote(paths.config / "public" / (c["keyName"] + ".pub"))}',
             f'    IdentityAgent {quote(agent_env(paths, c)["SSH_AUTH_SOCK"])}',
             '    ProxyCommand ' + shlex.join(command + ['proxy', alias, revision(c)]).replace('%', '%%'),
-            '    ProxyUseFdpass yes', '    ServerAliveInterval 30', '    ServerAliveCountMax 3',
+            '    ProxyUseFdpass ' + ('no' if 'jump' in c else 'yes'),
+            '    ServerAliveInterval 30', '    ServerAliveCountMax 3',
             '    ControlMaster no']
         if c.get('forwards'):
             lines += ['    SessionType none', '    RequestTTY no', '    ExitOnForwardFailure yes']
@@ -316,6 +342,11 @@ def generate_config(paths):
 
 def proxy(paths, connection):
     ensure(paths, connection)
+    if 'jump' in connection:
+        # OpenSSH owns the stream. Never resolve the gateway through ambient Host rules.
+        destination = f'[{connection["host"]}]:{connection.get("port", 22)}'
+        os.execlp('ssh', 'ssh', '-F', str(paths.config / 'ssh_config'),
+                  '-o', 'ClearAllForwardings=yes', '-W', destination, connection['jump'])
     with socket.create_connection((connection['host'], connection.get('port', 22)), timeout=15) as sock:
         sock.settimeout(None)
         with socket.socket(fileno=os.dup(1)) as output:

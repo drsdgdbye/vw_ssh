@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from . import ssh
-from .storage import Error, name, private_dir, read_json, write_file, write_json
+from .storage import Error, private_dir, read_json, write_file, write_json
 from .vault import Vault, validate_config
 
 FORMAT = 'vw-ssh-recovery-v2'
@@ -27,12 +27,8 @@ def derive(password, salt):
 def validate_payload(payload):
     if not isinstance(payload, dict) or not isinstance(payload.get('connections'), dict) or not isinstance(payload.get('keys'), dict):
         raise Error('Invalid recovery payload.')
-    all_connections = []
+    all_connections = list(ssh.validate_registry(payload['connections']).values())
     used = {}
-    for alias, c in payload['connections'].items():
-        name(alias)
-        ssh.validate_connection(c)
-        all_connections.append(c)
     legacy = payload.get('legacy')
     if legacy:
         ssh.validate_connection(legacy, identity=True)
